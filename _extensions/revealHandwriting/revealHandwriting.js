@@ -3,7 +3,7 @@
 **
 ** A plugin for reveal.js adding a handwriting canvas.
 **
-** Version: 1.6.5
+** Version: 1.6.6
 **
 ** License: MIT license
 **
@@ -45,6 +45,7 @@ const initHandwriting = function (Reveal) {
     let isDraggingSelection = false;
     let penStyleLock = false;
     let penSession = false;
+    let penHoveringReveal = false;
 
     let currentStrokeGroup = null;
     let dynamicTailPath = null;
@@ -288,7 +289,7 @@ const initHandwriting = function (Reveal) {
                             slideSvg.style.top = "0";
                             slideSvg.style.left = "0";
                             slideSvg.style.width = "100%";
-                            slideSvg.style.height = "100%";
+                            slideSvg.style.height = getSlideCanvasHeight(slide);
                             slideSvg.style.zIndex = "100";
                             slideSvg.style.pointerEvents = "none";
                             slideSvg.style.overflow = "visible";
@@ -460,8 +461,16 @@ const initHandwriting = function (Reveal) {
 
         const revealContainer = document.querySelector('.reveal');
         if (revealContainer) {
+            const setPenHovering = isHovering => {
+                penHoveringReveal = isHovering;
+                revealContainer.classList.toggle('pen-pointer-active', isHovering);
+                updatePenScrollLock();
+            };
+            revealContainer.addEventListener('pointerover', (e) => {
+                if (e.pointerType === 'pen') setPenHovering(true);
+            });
             revealContainer.addEventListener('pointermove', (e) => {
-                revealContainer.classList.toggle('pen-pointer-active', e.pointerType === 'pen');
+                if (e.pointerType === 'pen') setPenHovering(true);
                 if (penStyleLock) return;
 
                 if (e.pointerType === 'pen') {
@@ -471,6 +480,10 @@ const initHandwriting = function (Reveal) {
                 } else {
                     setCursorDefault();
                 }
+            });
+            revealContainer.addEventListener('pointerleave', (e) => {
+                if (e.pointerType !== 'pen') return;
+                setPenHovering(false);
             });
         }
 
@@ -518,7 +531,7 @@ const initHandwriting = function (Reveal) {
         slideSvg.style.top = "0";
         slideSvg.style.left = "0";
         slideSvg.style.width = "100%";
-        slideSvg.style.height = "100%";
+        slideSvg.style.height = getSlideCanvasHeight(slide);
         slideSvg.style.zIndex = "100";
         slideSvg.style.pointerEvents = "none";
         slideSvg.style.overflow = "visible";
@@ -536,6 +549,10 @@ const initHandwriting = function (Reveal) {
         penStrokes.setAttribute("class", "pen-strokes");
         slideSvg.appendChild(penStrokes);
         return slideSvg;
+    }
+
+    function getSlideCanvasHeight(slide) {
+        return slide.classList.contains('pdf-scroll-slide') ? 'var(--slide-height)' : '100%';
     }
 
     function updateActiveSlideGroup() {
@@ -611,14 +628,26 @@ const initHandwriting = function (Reveal) {
 
     function beginPenSession(e) {
         penSession = true;
+        updatePenScrollLock();
         if (svg) svg.style.pointerEvents = "all";
         try { if (svg) svg.setPointerCapture(e.pointerId); } catch (err) { }
     }
 
     function endPenSession(e) {
         penSession = false;
+        updatePenScrollLock();
         try { if (svg && svg.hasPointerCapture?.(e.pointerId)) svg.releasePointerCapture(e.pointerId); } catch (err) { }
         if (svg) svg.style.pointerEvents = "none";
+    }
+
+    function updatePenScrollLock() {
+        const penActive = penSession || penHoveringReveal;
+        document.documentElement.classList.toggle('pen-scroll-lock', penActive);
+
+        const viewport = Reveal.getViewportElement();
+        if (viewport) {
+            viewport.classList.toggle('pen-scroll-lock', penActive);
+        }
     }
 
 
@@ -2333,8 +2362,8 @@ const initHandwriting = function (Reveal) {
         const widthSlider = document.createElement('input');
         widthSlider.type = 'range';
         widthSlider.id = 'notes-stroke-width-slider';
-        widthSlider.min = 1;
-        widthSlider.max = 10;
+        widthSlider.min = 0.5;
+        widthSlider.max = 8;
         widthSlider.step = 0.5;
         widthSlider.value = strokeWidths[currentTool];
 

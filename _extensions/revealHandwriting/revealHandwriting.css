@@ -286,6 +286,15 @@
     touch-action: none;
 }
 
+html.pen-scroll-lock,
+.reveal-viewport.reveal-scroll.pen-scroll-lock {
+    touch-action: none;
+}
+
+html.pen-scroll-lock .reveal .slides section.pdf-scroll-slide {
+    touch-action: none;
+}
+
 .slide-notes-canvas image.pasted-image-content {
     cursor: move;
 }
