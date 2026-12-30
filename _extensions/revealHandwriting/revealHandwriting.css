@@ -58,6 +58,11 @@
     background-color: #f8f9fa;
 }
 
+#notes-paste-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
 .notes-ui-button svg {
     width: var(--notes-icon-size);
     height: var(--notes-icon-size);
@@ -190,16 +195,51 @@
 
 #notes-delete-button-container {
     position: fixed;
-    bottom: 10px;
+    bottom: calc(var(--notes-bottom) + var(--notes-button-size) + 12px);
     left: 50%;
     transform: translateX(-50%);
     z-index: 1001;
     display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    background: #f8f9fa;
+    border: 1px solid #ced4da;
+    border-radius: 28px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.notes-selection-action {
+    min-width: 64px;
+    min-height: 44px;
+    padding: 0 14px;
+    background: #f8f9fa;
+    border: 1px solid #ced4da;
+    border-radius: 22px;
+    color: #495057;
+    font: 600 14px sans-serif;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.notes-selection-action:hover:not(:disabled) {
+    background: #e9ecef;
+}
+
+.notes-selection-action:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.notes-selection-action:focus-visible,
+#notes-delete-button:focus-visible {
+    outline: 2px solid #325B8B;
+    outline-offset: 2px;
 }
 
 #notes-delete-button {
-    width: 36px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
     background: #dc2626;
     border: 1px solid #b91c1c;
     border-radius: 50%;

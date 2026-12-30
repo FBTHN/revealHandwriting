@@ -3,7 +3,7 @@
 **
 ** A plugin for reveal.js adding a handwriting canvas.
 **
-** Version: 1.6.2
+** Version: 1.6.5
 **
 ** License: MIT license
 **
@@ -55,6 +55,8 @@ const initHandwriting = function (Reveal) {
     let currentSlideGroup = null;
     let lassoPoints = [];
     let selectedElements = [];
+    let copiedElements = [];
+    let pasteCount = 0;
     let selectionBaseTransforms = new Map();
     let dragStartPos = { x: 0, y: 0 };
     let selectedImageGroup = null;
@@ -130,36 +132,37 @@ const initHandwriting = function (Reveal) {
     const CIRCLE_ICON_SVG = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="#000000" stroke-width="2"/><circle cx="12" cy="12" r="1.5" fill="#000000"/></svg>`;
     const ARC_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M20 12 A8 8 0 0 0 12 4" fill="none" stroke="#000000" stroke-width="2"/><circle cx="12" cy="12" r="1.5" fill="#000000"/></svg>`;
     const IMAGE_ICON_SVG = `<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="#495057" stroke-width="1.8"/><circle cx="8.5" cy="9" r="1.5" fill="#495057"/><path d="m5 17 5-5 3 3 2-2 4 4" fill="none" stroke="#495057" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const PASTE_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M19 3h-4.18C14.4 1.84 13.3 1 12 1s-2.4.84-2.82 2H5c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 0c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zm7 18H5V5h2v3h10V5h2v16z"/></svg>`;
     const SAVE_ICON = `<svg viewBox="0 0 24 24"><path d="M17 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7l-4-4zm-5 16a3 3 0 1 1 0-6 3 3 0 0 1 0 6zM15 9H5V5h10v4z"/></svg>`;
     const UNDO_ICON = `<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5v3h4a7 7 0 0 1 0 14h-1v-2h1a5 5 0 0 0 0-10H9v5z"/></svg>`;
+    const FULLSCREEN_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6" fill="none" stroke="#495057" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const EXIT_FULLSCREEN_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M9 3v6H3M21 9h-6V3M15 21v-6h6M3 15h6v6" fill="none" stroke="#495057" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const SVG_NS = "http://www.w3.org/2000/svg";
 
     let saveTimeout;
     let undoStack = [];
-    let lastKnownDrawingState = null;
+    let lastKnownDrawingStates = new Map();
+    let dirtySlideIds = new Set();
     const MAX_UNDO_STEPS = 20;
+
+    function getSlideId(slideSvg) {
+        let id = slideSvg.getAttribute('data-slide-id');
+        if (!id) {
+            const slide = slideSvg.closest('section');
+            if (slide) {
+                const indices = Reveal.getIndices(slide);
+                id = `slide-${indices.h}-${indices.v}`;
+                slideSvg.setAttribute('data-slide-id', id);
+            }
+        }
+        return id;
+    }
 
     function getPersistentCanvasContent(slideSvg) {
         const clone = slideSvg.cloneNode(true);
+        clone.querySelectorAll('.selected-stroke').forEach(clearSelectionStyle);
         clone.querySelectorAll('.pasted-image-controls-layer').forEach(controls => controls.remove());
         return clone.innerHTML;
-    }
-
-    function captureDrawingState() {
-        const state = {};
-        document.querySelectorAll('.slide-notes-canvas').forEach(slideSvg => {
-            let id = slideSvg.getAttribute('data-slide-id');
-            if (!id) {
-                const slide = slideSvg.closest('section');
-                if (slide) {
-                    const indices = Reveal.getIndices(slide);
-                    id = `slide-${indices.h}-${indices.v}`;
-                    slideSvg.setAttribute('data-slide-id', id);
-                }
-            }
-            if (id) state[id] = getPersistentCanvasContent(slideSvg);
-        });
-        return JSON.stringify(state);
     }
 
     function updateUndoButton() {
@@ -172,80 +175,95 @@ const initHandwriting = function (Reveal) {
         button.setAttribute('aria-label', button.title);
     }
 
-    function recordUndoStep() {
-        const currentState = captureDrawingState();
-        if (lastKnownDrawingState === null) {
-            lastKnownDrawingState = currentState;
+    function recordUndoStep(slideSvg = currentSlideGroup) {
+        if (!slideSvg) return;
+        const id = getSlideId(slideSvg);
+        if (!id) return;
+
+        const currentState = getPersistentCanvasContent(slideSvg);
+        if (!lastKnownDrawingStates.has(id)) {
+            lastKnownDrawingStates.set(id, currentState);
             return;
         }
-        if (currentState === lastKnownDrawingState) return;
+        const previousState = lastKnownDrawingStates.get(id);
+        if (currentState === previousState) return;
 
-        undoStack.push(lastKnownDrawingState);
+        undoStack.push({ slideId: id, content: previousState });
         if (undoStack.length > MAX_UNDO_STEPS) undoStack.shift();
-        lastKnownDrawingState = currentState;
+        lastKnownDrawingStates.set(id, currentState);
         updateUndoButton();
     }
 
     function undoLastAction() {
         if (undoStack.length === 0) return;
 
-        const previousState = JSON.parse(undoStack.pop());
-        Reveal.getSlides().forEach(slide => {
-            const indices = Reveal.getIndices(slide);
-            const id = `slide-${indices.h}-${indices.v}`;
-            let slideSvg = slide.querySelector('.slide-notes-canvas');
-
-            if (Object.prototype.hasOwnProperty.call(previousState, id)) {
-                if (!slideSvg) slideSvg = createSlideCanvas(slide, id);
-                slideSvg.innerHTML = previousState[id];
-            } else if (slideSvg) {
-                slideSvg.remove();
+        const previousState = undoStack.pop();
+        let targetCanvas = null;
+        Reveal.getSlides().some(slide => {
+            const slideSvg = slide.querySelector('.slide-notes-canvas');
+            if (slideSvg && getSlideId(slideSvg) === previousState.slideId) {
+                targetCanvas = slideSvg;
+                return true;
             }
+            return false;
         });
+        if (!targetCanvas) {
+            console.warn('Handwriting plugin: Cannot undo because the slide no longer exists.');
+            updateUndoButton();
+            return;
+        }
 
+        targetCanvas.innerHTML = previousState.content;
         updateActiveSlideGroup();
-        lastKnownDrawingState = captureDrawingState();
-        saveToSessionStorage();
+        lastKnownDrawingStates.set(previousState.slideId, getPersistentCanvasContent(targetCanvas));
+        dirtySlideIds.add(previousState.slideId);
+        flushPendingSave();
         updateUndoButton();
     }
 
-    function requestSave() {
-        recordUndoStep();
+    function requestSave(slideSvg = currentSlideGroup) {
+        recordUndoStep(slideSvg);
+        if (slideSvg) {
+            const id = getSlideId(slideSvg);
+            if (id) dirtySlideIds.add(id);
+        }
         clearTimeout(saveTimeout);
         saveTimeout = setTimeout(saveToSessionStorage, 300);
     }
 
+    function flushPendingSave() {
+        clearTimeout(saveTimeout);
+        saveToSessionStorage();
+    }
+
     function saveToSessionStorage() {
+        if (dirtySlideIds.size === 0) return;
+
         try {
             const stored = sessionStorage.getItem('revealHandwritingData');
             const data = stored ? JSON.parse(stored) : {};
 
-            const allCanvases = document.querySelectorAll('.slide-notes-canvas');
-            const currentSlideIds = new Set();
+            const canvasesById = new Map();
+            document.querySelectorAll('.slide-notes-canvas').forEach(slideSvg => {
+                const id = getSlideId(slideSvg);
+                if (id) canvasesById.set(id, slideSvg);
+            });
 
-            allCanvases.forEach(slideSvg => {
-                let id = slideSvg.getAttribute('data-slide-id');
-
-                if (!id) {
-                    const slide = slideSvg.closest('section');
-                    if (slide) {
-                        const indices = Reveal.getIndices(slide);
-                        id = `slide-${indices.h}-${indices.v}`;
-                        slideSvg.setAttribute('data-slide-id', id);
-                    }
-                }
-
-                if (id) {
+            dirtySlideIds.forEach(id => {
+                const slideSvg = canvasesById.get(id);
+                if (slideSvg) {
                     data[id] = getPersistentCanvasContent(slideSvg);
-                    currentSlideIds.add(id);
+                } else {
+                    delete data[id];
                 }
             });
 
             Object.keys(data).forEach(id => {
-                if (id.indexOf('slide-') === 0 && !currentSlideIds.has(id)) delete data[id];
+                if (id.indexOf('slide-') === 0 && !canvasesById.has(id)) delete data[id];
             });
 
             sessionStorage.setItem('revealHandwritingData', JSON.stringify(data));
+            dirtySlideIds.clear();
         } catch (e) {
             console.warn("Handwriting plugin: Failed to save to sessionStorage", e);
         }
@@ -476,11 +494,18 @@ const initHandwriting = function (Reveal) {
         });
 
         Reveal.on('slidechanged', () => {
+            flushPendingSave();
             updateActiveSlideGroup();
-            lastKnownDrawingState = captureDrawingState();
+            if (currentSlideGroup) {
+                const id = getSlideId(currentSlideGroup);
+                if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
+            }
         });
         updateActiveSlideGroup();
-        lastKnownDrawingState = captureDrawingState();
+        if (currentSlideGroup) {
+            const id = getSlideId(currentSlideGroup);
+            if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
+        }
         updateUndoButton();
 
     });
@@ -809,20 +834,41 @@ const initHandwriting = function (Reveal) {
         if (lassoPoints.length < 3) return;
 
         selectedElements = [];
-        const groups = Array.from(currentSlideGroup.querySelectorAll('g.stroke-group, circle.dot'));
+        const groups = Array.from(currentSlideGroup.querySelectorAll('g.stroke-group, circle.dot, g.pasted-image'));
 
         groups.forEach(group => {
             if (group.id === 'current-lasso') return;
 
-            if (group.tagName === 'circle') {
+            if (group.classList.contains('pasted-image')) {
+                const image = group.querySelector('image');
+                if (!image) return;
+
+                const x = parseFloat(image.getAttribute('x'));
+                const y = parseFloat(image.getAttribute('y'));
+                const width = parseFloat(image.getAttribute('width'));
+                const height = parseFloat(image.getAttribute('height'));
+                const corners = [
+                    [x, y],
+                    [x + width, y],
+                    [x + width, y + height],
+                    [x, y + height]
+                ];
+                const isInside = corners.every(([cornerX, cornerY]) => {
+                    const point = getElementPointInSvg(image, cornerX, cornerY);
+                    return point && isPointInPolygon(point, lassoPoints);
+                });
+
+                if (isInside) {
+                    selectedElements.push(group);
+                    styleSelectedElement(group);
+                }
+            } else if (group.tagName === 'circle') {
                 const cx = parseFloat(group.getAttribute('cx'));
                 const cy = parseFloat(group.getAttribute('cy'));
                 const point = getElementPointInSvg(group, cx, cy);
                 if (point && isPointInPolygon(point, lassoPoints)) {
                     selectedElements.push(group);
-                    group.classList.add('selected-stroke');
-                    group.style.fill = "#ff0000";
-                    group.style.opacity = "0.7";
+                    styleSelectedElement(group);
                 }
             } else {
                 const paths = Array.from(group.querySelectorAll('path, circle'));
@@ -850,12 +896,130 @@ const initHandwriting = function (Reveal) {
 
                 if (isInside) {
                     selectedElements.push(group);
-                    group.classList.add('selected-stroke');
-                    group.style.stroke = "#ff0000";
-                    group.style.opacity = "0.7";
+                    styleSelectedElement(group);
                 }
             }
         });
+    }
+
+    function styleSelectedElement(element) {
+        element.classList.add('selected-stroke');
+        if (element.classList.contains('pasted-image')) {
+            const image = element.querySelector('image');
+            if (image) {
+                const outline = document.createElementNS(SVG_NS, 'rect');
+                outline.setAttribute('class', 'lasso-image-selection');
+                outline.setAttribute('x', image.getAttribute('x'));
+                outline.setAttribute('y', image.getAttribute('y'));
+                outline.setAttribute('width', image.getAttribute('width'));
+                outline.setAttribute('height', image.getAttribute('height'));
+                outline.setAttribute('fill', 'none');
+                outline.setAttribute('stroke', '#ff0000');
+                outline.setAttribute('stroke-width', '2');
+                outline.setAttribute('pointer-events', 'none');
+                element.appendChild(outline);
+            }
+        } else if (element.tagName === 'circle') {
+            element.style.fill = "#ff0000";
+        } else {
+            element.style.stroke = "#ff0000";
+        }
+        element.style.opacity = "0.7";
+    }
+
+    function clearSelectionStyle(element) {
+        element.classList.remove('selected-stroke');
+        element.querySelectorAll('.lasso-image-selection').forEach(outline => outline.remove());
+        if (element.tagName === 'circle') {
+            element.style.removeProperty('fill');
+        } else {
+            element.style.removeProperty('stroke');
+        }
+        element.style.removeProperty('opacity');
+        element.style.removeProperty('transform');
+    }
+
+    function copySelection() {
+        if (selectedElements.length === 0) return;
+        copiedElements = selectedElements.map(element => {
+            const clone = element.cloneNode(true);
+            clearSelectionStyle(clone);
+            return {
+                element: clone,
+                layer: element.classList.contains('pasted-image')
+                    ? '.pasted-images'
+                    : element.closest('.marker-strokes') ? '.marker-strokes' : '.pen-strokes'
+            };
+        });
+        pasteCount = 0;
+        updateClipboardButtons();
+    }
+
+    function updateClipboardButtons() {
+        const canCopy = selectedElements.length > 0;
+        const canPaste = copiedElements.length > 0;
+        const copyButton = document.getElementById('notes-selection-copy-button');
+        const selectionPasteButton = document.getElementById('notes-selection-paste-button');
+        const pasteButton = document.getElementById('notes-paste-button');
+        if (copyButton) copyButton.disabled = !canCopy;
+        if (selectionPasteButton) selectionPasteButton.disabled = !canPaste;
+        if (pasteButton) pasteButton.disabled = !canPaste;
+    }
+
+    function pasteSelection() {
+        if (copiedElements.length === 0) return;
+        const currentSlide = Reveal.getCurrentSlide();
+        if (!currentSlide) return;
+        if (!currentSlideGroup || !currentSlide.contains(currentSlideGroup)) {
+            updateActiveSlideGroup();
+        }
+        if (!currentSlideGroup) return;
+
+        clearSelection();
+        const offset = 20 * ++pasteCount;
+        selectedElements = copiedElements.map(item => {
+            const parent = currentSlideGroup.querySelector(item.layer);
+            if (!parent) {
+                console.warn(`Handwriting plugin: Cannot paste because the ${item.layer} layer is missing.`);
+                return null;
+            }
+
+            const clone = item.element.cloneNode(true);
+            if (item.layer === '.pasted-images') {
+                clone.setAttribute('data-center-x', parseFloat(clone.getAttribute('data-center-x')) + offset);
+                clone.setAttribute('data-center-y', parseFloat(clone.getAttribute('data-center-y')) + offset);
+                updatePastedImageTransform(clone);
+            } else {
+                const baseTransform = clone.getAttribute('transform') || '';
+                clone.setAttribute('transform', `${baseTransform} translate(${offset}, ${offset})`.trim());
+            }
+            parent.appendChild(clone);
+            styleSelectedElement(clone);
+            return clone;
+        }).filter(Boolean);
+
+        if (selectedElements.length === 0) return;
+        isMovingSelection = true;
+        if (svg) svg.style.pointerEvents = "all";
+        const deleteButton = document.getElementById('notes-delete-button-container');
+        if (deleteButton) deleteButton.style.display = 'flex';
+        updateClipboardButtons();
+        requestSave();
+    }
+
+    function handleSelectionClipboardKeydown(event) {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target && (target.closest('input, textarea, select') || target.isContentEditable)) return;
+        if ((!event.ctrlKey && !event.metaKey) || event.altKey) return;
+
+        const key = event.key.toLowerCase();
+        if (key === 'c' && selectedElements.length > 0) {
+            event.preventDefault();
+            copySelection();
+        } else if (key === 'v' && copiedElements.length > 0) {
+            event.preventDefault();
+            pasteSelection();
+        }
     }
 
     function absorbPenEvents(evt) {
@@ -876,16 +1040,7 @@ const initHandwriting = function (Reveal) {
         }
 
         selectedElements.forEach(el => {
-            el.classList.remove('selected-stroke');
-
-            if (el.tagName === 'circle') {
-                el.style.fill = "";
-            } else {
-                el.style.stroke = "";
-            }
-
-            el.style.opacity = "";
-            el.style.transform = "";
+            clearSelectionStyle(el);
         });
 
         selectedElements = [];
@@ -898,12 +1053,22 @@ const initHandwriting = function (Reveal) {
 
         const deleteBtnContainer = document.getElementById('notes-delete-button-container');
         if (deleteBtnContainer) deleteBtnContainer.style.display = 'none';
+        updateClipboardButtons();
         clearSelectedImage();
     }
 
     function moveSelectedElements(dx, dy) {
         selectedElements.forEach(el => {
             const baseTransform = selectionBaseTransforms.get(el) || '';
+            if (el.classList.contains('pasted-image')) {
+                const baseCenter = selectionBaseTransforms.get(el);
+                if (baseCenter) {
+                    el.setAttribute('data-center-x', baseCenter.centerX + dx);
+                    el.setAttribute('data-center-y', baseCenter.centerY + dy);
+                    updatePastedImageTransform(el);
+                }
+                return;
+            }
             if (dx === 0 && dy === 0) {
                 if (baseTransform) el.setAttribute('transform', baseTransform);
                 else el.removeAttribute('transform');
@@ -1208,8 +1373,11 @@ const initHandwriting = function (Reveal) {
     }
 
     function setupPenEvents() {
+        document.addEventListener('keydown', handleSelectionClipboardKeydown);
+
         window.addEventListener('pointerdown', event => {
             if (event.pointerType === 'pen') return;
+            if (currentTool === 'lasso' || isMovingSelection) return;
             const target = event.target instanceof Element ? event.target : null;
             const imageControls = target ? target.closest('.pasted-image-controls') : null;
             const imageId = imageControls ? imageControls.getAttribute('data-image-id') : null;
@@ -1268,14 +1436,16 @@ const initHandwriting = function (Reveal) {
                 }
             }
 
-            if (e.pointerType !== 'pen') {
+            const isMouseSelection = e.pointerType === 'mouse' &&
+                (currentTool === 'lasso' || isMovingSelection);
+            if (e.pointerType !== 'pen' && !isMouseSelection) {
                 if (svg) svg.style.pointerEvents = "none";
                 return;
             }
 
             if (!svg) return;
 
-            beginPenSession(e);
+            if (e.pointerType === 'pen') beginPenSession(e);
 
             if (
                 e.target.closest('#notes-tool-container') ||
@@ -1285,7 +1455,12 @@ const initHandwriting = function (Reveal) {
                 e.target.closest('z-controls')
             ) return;
 
-            absorbPenEvents(e);
+            if (e.pointerType === 'pen') {
+                absorbPenEvents(e);
+            } else {
+                e.preventDefault();
+                e.stopPropagation();
+            }
             svg.style.pointerEvents = "all";
 
             const pData = getPointData(e);
@@ -1294,7 +1469,15 @@ const initHandwriting = function (Reveal) {
                 isDraggingSelection = true;
                 dragStartPos = { x: pData.x, y: pData.y };
                 selectionBaseTransforms = new Map(
-                    selectedElements.map(el => [el, el.getAttribute('transform') || ''])
+                    selectedElements.map(el => [
+                        el,
+                        el.classList.contains('pasted-image')
+                            ? {
+                                centerX: parseFloat(el.getAttribute('data-center-x')),
+                                centerY: parseFloat(el.getAttribute('data-center-y'))
+                            }
+                            : el.getAttribute('transform') || ''
+                    ])
                 );
                 svg.setPointerCapture(e.pointerId);
                 return;
@@ -1734,9 +1917,11 @@ const initHandwriting = function (Reveal) {
         }, true);
 
         window.addEventListener('pointermove', (e) => {
-            if (e.pointerType !== 'pen') return;
+            const isMouseSelection = e.pointerType === 'mouse' && (isLassoing || isDraggingSelection);
+            if (e.pointerType !== 'pen' && !isMouseSelection) return;
 
-            if (currentTool === 'line' || currentTool === 'arrow' || currentTool === 'rectangle' || currentTool === 'circle' || currentTool === 'arc') {
+            if (e.pointerType === 'pen' &&
+                (currentTool === 'line' || currentTool === 'arrow' || currentTool === 'rectangle' || currentTool === 'circle' || currentTool === 'arc')) {
                 if (e.target.closest('#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette')) {
                     if (currentTool === 'line' && tempLinePath) tempLinePath.style.display = 'none';
                     if (currentTool === 'arrow' && currentArrowGroup) currentArrowGroup.style.display = 'none';
@@ -1813,8 +1998,9 @@ const initHandwriting = function (Reveal) {
                 }
                 if (!penSession || (e.buttons === 0 && !e.altKey)) return;
             } else {
-                if (!penSession || (e.buttons === 0 && !e.altKey)) return;
-                if (e.target.closest('#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette')) return;
+                if (e.pointerType === 'pen' && (!penSession || (e.buttons === 0 && !e.altKey))) return;
+                if (e.pointerType === 'pen' &&
+                    e.target.closest('#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette')) return;
             }
 
             absorbPenEvents(e);
@@ -1867,11 +2053,18 @@ const initHandwriting = function (Reveal) {
         }, { passive: false });
 
         window.addEventListener('pointerup', (e) => {
-            if (e.pointerType !== 'pen') return;
-            endPenSession(e);
+            const isMouseSelection = e.pointerType === 'mouse' && (isDraggingSelection || isLassoing);
+            if (e.pointerType !== 'pen' && !isMouseSelection) return;
+            if (e.pointerType === 'pen') endPenSession(e);
 
-            if (e.target.closest('#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette')) return;
-            absorbPenEvents(e);
+            if (e.pointerType === 'pen' &&
+                e.target.closest('#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette')) return;
+            if (e.pointerType === 'pen') {
+                absorbPenEvents(e);
+            } else {
+                e.preventDefault();
+                e.stopPropagation();
+            }
 
             if (svg && svg.hasPointerCapture(e.pointerId)) {
                 svg.releasePointerCapture(e.pointerId);
@@ -1898,6 +2091,7 @@ const initHandwriting = function (Reveal) {
                     isMovingSelection = true;
                     if (svg) svg.style.pointerEvents = "all";
                     document.getElementById('notes-delete-button-container').style.display = 'flex';
+                    updateClipboardButtons();
                 } else {
                     if (lassoEl) lassoEl.remove();
                 }
@@ -1938,6 +2132,9 @@ const initHandwriting = function (Reveal) {
             }
             if (isDrawing) {
                 isDrawing = false;
+                const strokeCanvas = (currentStrokeGroup
+                    ? currentStrokeGroup.closest('.slide-notes-canvas')
+                    : null) || currentSlideGroup;
 
                 if (currentStrokeGroup && currentPoints.length === 1 && pendingPoints.length === 0) {
                     const p = currentPoints[0];
@@ -1959,9 +2156,9 @@ const initHandwriting = function (Reveal) {
                     if (currentTool === 'marker') {
                         dot.setAttribute("fill-opacity", "0.6");
                         dot.style.mixBlendMode = "multiply";
-                        currentSlideGroup.querySelector('.marker-strokes').appendChild(dot);
+                        strokeCanvas.querySelector('.marker-strokes').appendChild(dot);
                     } else {
-                        currentSlideGroup.querySelector('.pen-strokes').appendChild(dot);
+                        strokeCanvas.querySelector('.pen-strokes').appendChild(dot);
                     }
                 }
                 else if (currentStrokeGroup) {
@@ -1999,7 +2196,7 @@ const initHandwriting = function (Reveal) {
                 currentStrokeGroup = null;
                 dynamicTailPath = null;
 
-                requestSave();
+                requestSave(strokeCanvas);
             }
             isErasing = false;
         }
@@ -2216,6 +2413,7 @@ const initHandwriting = function (Reveal) {
         menu.appendChild(colorSection);
         menu.appendChild(widthSection);
         menu.appendChild(lineStyleSection);
+
         document.body.appendChild(menu);
 
         const fillPalette = document.createElement('div');
@@ -2310,6 +2508,17 @@ const initHandwriting = function (Reveal) {
         undoButton.addEventListener('click', undoLastAction);
         container.appendChild(undoButton);
 
+        const pasteButton = document.createElement('button');
+        pasteButton.type = 'button';
+        pasteButton.id = 'notes-paste-button';
+        pasteButton.className = 'notes-ui-button';
+        pasteButton.title = 'Paste copied selection';
+        pasteButton.setAttribute('aria-label', pasteButton.title);
+        pasteButton.innerHTML = PASTE_ICON_SVG;
+        pasteButton.disabled = true;
+        pasteButton.addEventListener('click', pasteSelection);
+        container.appendChild(pasteButton);
+
         const imageFileInput = document.createElement('input');
         imageFileInput.type = 'file';
         imageFileInput.accept = 'image/*';
@@ -2339,10 +2548,66 @@ const initHandwriting = function (Reveal) {
         saveButton.onclick = saveSlidesAsHTML;
         container.appendChild(saveButton);
 
+        const fullscreenButton = document.createElement('button');
+        fullscreenButton.type = 'button';
+        fullscreenButton.id = 'notes-fullscreen-button';
+        fullscreenButton.className = 'notes-ui-button';
+
+        const updateFullscreenButton = () => {
+            const isFullscreen = Boolean(document.fullscreenElement);
+            fullscreenButton.title = isFullscreen ? 'Exit full screen' : 'Enter full screen';
+            fullscreenButton.setAttribute('aria-label', fullscreenButton.title);
+            fullscreenButton.setAttribute('aria-pressed', String(isFullscreen));
+            fullscreenButton.innerHTML = isFullscreen ? EXIT_FULLSCREEN_ICON_SVG : FULLSCREEN_ICON_SVG;
+        };
+
+        fullscreenButton.addEventListener('click', async () => {
+            try {
+                if (document.fullscreenElement) {
+                    await document.exitFullscreen();
+                } else if (document.documentElement.requestFullscreen) {
+                    await document.documentElement.requestFullscreen();
+                } else {
+                    window.alert('Full-screen mode is not supported by this browser.');
+                }
+            } catch (error) {
+                console.warn('Handwriting plugin: Unable to toggle full-screen mode.', error);
+                window.alert('The presentation could not change full-screen mode.');
+            }
+        });
+        document.addEventListener('fullscreenchange', updateFullscreenButton);
+        updateFullscreenButton();
+        container.appendChild(fullscreenButton);
+
         document.body.appendChild(container);
 
         const deleteBtnContainer = document.createElement('div');
         deleteBtnContainer.id = 'notes-delete-button-container';
+        deleteBtnContainer.setAttribute('role', 'toolbar');
+        deleteBtnContainer.setAttribute('aria-label', 'Selected object actions');
+
+        const copySelectionButton = document.createElement('button');
+        copySelectionButton.type = 'button';
+        copySelectionButton.id = 'notes-selection-copy-button';
+        copySelectionButton.className = 'notes-selection-action';
+        copySelectionButton.textContent = 'Copy';
+        copySelectionButton.title = 'Copy selection';
+        copySelectionButton.setAttribute('aria-label', copySelectionButton.title);
+        copySelectionButton.disabled = true;
+        copySelectionButton.addEventListener('click', copySelection);
+        deleteBtnContainer.appendChild(copySelectionButton);
+
+        const pasteSelectionButton = document.createElement('button');
+        pasteSelectionButton.type = 'button';
+        pasteSelectionButton.id = 'notes-selection-paste-button';
+        pasteSelectionButton.className = 'notes-selection-action';
+        pasteSelectionButton.textContent = 'Paste';
+        pasteSelectionButton.title = 'Paste copied selection';
+        pasteSelectionButton.setAttribute('aria-label', pasteSelectionButton.title);
+        pasteSelectionButton.disabled = true;
+        pasteSelectionButton.addEventListener('click', pasteSelection);
+        deleteBtnContainer.appendChild(pasteSelectionButton);
+
         const deleteBtn = document.createElement('div');
         deleteBtn.id = 'notes-delete-button';
         deleteBtn.title = 'Delete Selection';
