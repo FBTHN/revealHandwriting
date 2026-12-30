@@ -46,6 +46,8 @@ const initHandwriting = function (Reveal) {
     let penStyleLock = false;
     let penSession = false;
     let penHoveringReveal = false;
+    let suppressPenHoverLock = false;
+    const activeTouchPointers = new Set();
 
     let currentStrokeGroup = null;
     let dynamicTailPath = null;
@@ -138,6 +140,8 @@ const initHandwriting = function (Reveal) {
     const UNDO_ICON = `<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5v3h4a7 7 0 0 1 0 14h-1v-2h1a5 5 0 0 0 0-10H9v5z"/></svg>`;
     const FULLSCREEN_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6" fill="none" stroke="#495057" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const EXIT_FULLSCREEN_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M9 3v6H3M21 9h-6V3M15 21v-6h6M3 15h6v6" fill="none" stroke="#495057" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const PREVIOUS_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>`;
+    const NEXT_ICON_SVG = `<svg viewBox="0 0 24 24"><path d="M8.59 16.59 10 18l6-6-6-6-1.41 1.41L13.17 12z"/></svg>`;
     const SVG_NS = "http://www.w3.org/2000/svg";
 
     let saveTimeout;
@@ -174,6 +178,20 @@ const initHandwriting = function (Reveal) {
             ? `Undo last action (${undoStack.length} available)`
             : 'Nothing to undo';
         button.setAttribute('aria-label', button.title);
+    }
+
+    function updateNavigationButtons() {
+        const previousButton = document.getElementById('notes-previous-slide-button');
+        const nextButton = document.getElementById('notes-next-slide-button');
+        if (!previousButton || !nextButton) return;
+
+        const routes = Reveal.availableRoutes();
+        previousButton.disabled = !routes.left && !routes.up;
+        nextButton.disabled = !routes.right && !routes.down;
+        previousButton.setAttribute('aria-label', 'Previous slide');
+        nextButton.setAttribute('aria-label', 'Next slide');
+        previousButton.title = 'Previous slide';
+        nextButton.title = 'Next slide';
     }
 
     function recordUndoStep(slideSvg = currentSlideGroup) {
@@ -457,20 +475,17 @@ const initHandwriting = function (Reveal) {
     };
 
     Reveal.on('ready', event => {
+        Reveal.configure({ controls: false });
         loadFromSessionStorage();
 
         const revealContainer = document.querySelector('.reveal');
         if (revealContainer) {
-            const setPenHovering = isHovering => {
-                penHoveringReveal = isHovering;
-                revealContainer.classList.toggle('pen-pointer-active', isHovering);
-                updatePenScrollLock();
-            };
-            revealContainer.addEventListener('pointerover', (e) => {
-                if (e.pointerType === 'pen') setPenHovering(true);
-            });
             revealContainer.addEventListener('pointermove', (e) => {
-                if (e.pointerType === 'pen') setPenHovering(true);
+                if (e.pointerType === 'pen' && !suppressPenHoverLock &&
+                    activeTouchPointers.size === 0 && !penHoveringReveal) {
+                    penHoveringReveal = true;
+                    updatePenScrollLock();
+                }
                 if (penStyleLock) return;
 
                 if (e.pointerType === 'pen') {
@@ -481,11 +496,43 @@ const initHandwriting = function (Reveal) {
                     setCursorDefault();
                 }
             });
-            revealContainer.addEventListener('pointerleave', (e) => {
-                if (e.pointerType !== 'pen') return;
-                setPenHovering(false);
+            revealContainer.addEventListener('pointerleave', event => {
+                if (event.pointerType !== 'pen') return;
+                penHoveringReveal = false;
+                suppressPenHoverLock = false;
+                revealContainer.classList.remove('pen-pointer-active');
+                updatePenScrollLock();
             });
+
+            window.addEventListener('pointerover', event => {
+                if (!(event.target instanceof Element) || !revealContainer.contains(event.target)) return;
+
+                if (event.pointerType === 'touch') {
+                    activeTouchPointers.add(event.pointerId);
+                    penHoveringReveal = false;
+                    updatePenScrollLock();
+                } else if (event.pointerType === 'pen') {
+                    if (suppressPenHoverLock) return;
+                    penHoveringReveal = true;
+                    revealContainer.classList.add('pen-pointer-active');
+                    updatePenScrollLock();
+                }
+            }, true);
         }
+        ['pointerup', 'pointercancel'].forEach(type => {
+            window.addEventListener(type, event => {
+                if (event.pointerType === 'touch') {
+                    activeTouchPointers.delete(event.pointerId);
+                    if (type === 'pointerup' && activeTouchPointers.size === 0) {
+                        suppressPenHoverLock = false;
+                    }
+                }
+            }, true);
+        });
+        window.addEventListener('touchend', () => {
+            activeTouchPointers.clear();
+            suppressPenHoverLock = false;
+        }, true);
 
         const existingUI = document.querySelectorAll('#notes-tool-container, #notes-delete-button-container, #notes-tool-tip, #notes-tool-menu, #polygon-fill-palette');
         existingUI.forEach(el => el.remove());
@@ -509,17 +556,21 @@ const initHandwriting = function (Reveal) {
         Reveal.on('slidechanged', () => {
             flushPendingSave();
             updateActiveSlideGroup();
+            updateNavigationButtons();
             if (currentSlideGroup) {
                 const id = getSlideId(currentSlideGroup);
                 if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
             }
         });
+        Reveal.on('fragmentshown', updateNavigationButtons);
+        Reveal.on('fragmenthidden', updateNavigationButtons);
         updateActiveSlideGroup();
         if (currentSlideGroup) {
             const id = getSlideId(currentSlideGroup);
             if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
         }
         updateUndoButton();
+        updateNavigationButtons();
 
     });
 
@@ -635,6 +686,10 @@ const initHandwriting = function (Reveal) {
 
     function endPenSession(e) {
         penSession = false;
+        penHoveringReveal = false;
+        suppressPenHoverLock = true;
+        const revealContainer = document.querySelector('.reveal');
+        if (revealContainer) revealContainer.classList.remove('pen-pointer-active');
         updatePenScrollLock();
         try { if (svg && svg.hasPointerCapture?.(e.pointerId)) svg.releasePointerCapture(e.pointerId); } catch (err) { }
         if (svg) svg.style.pointerEvents = "none";
@@ -2607,6 +2662,22 @@ const initHandwriting = function (Reveal) {
         document.addEventListener('fullscreenchange', updateFullscreenButton);
         updateFullscreenButton();
         container.appendChild(fullscreenButton);
+
+        const previousButton = document.createElement('button');
+        previousButton.type = 'button';
+        previousButton.id = 'notes-previous-slide-button';
+        previousButton.className = 'notes-ui-button';
+        previousButton.innerHTML = PREVIOUS_ICON_SVG;
+        previousButton.addEventListener('click', () => Reveal.prev());
+        container.appendChild(previousButton);
+
+        const nextButton = document.createElement('button');
+        nextButton.type = 'button';
+        nextButton.id = 'notes-next-slide-button';
+        nextButton.className = 'notes-ui-button';
+        nextButton.innerHTML = NEXT_ICON_SVG;
+        nextButton.addEventListener('click', () => Reveal.next());
+        container.appendChild(nextButton);
 
         document.body.appendChild(container);
 

@@ -26,6 +26,10 @@
     display: none !important;
 }
 
+.reveal .controls {
+    display: none !important;
+}
+
 .notes-ui-button {
     width: var(--notes-button-size);
     height: var(--notes-button-size);
@@ -58,9 +62,16 @@
     background-color: #f8f9fa;
 }
 
-#notes-paste-button:disabled {
+#notes-paste-button:disabled,
+#notes-previous-slide-button:disabled,
+#notes-next-slide-button:disabled {
     cursor: not-allowed;
     opacity: 0.5;
+}
+
+#notes-previous-slide-button:disabled:hover,
+#notes-next-slide-button:disabled:hover {
+    background-color: #f8f9fa;
 }
 
 .notes-ui-button svg {
@@ -292,7 +303,7 @@ html.pen-scroll-lock,
 }
 
 html.pen-scroll-lock .reveal .slides section.pdf-scroll-slide {
-    touch-action: none;
+    touch-action: none !important;
 }
 
 .slide-notes-canvas image.pasted-image-content {
