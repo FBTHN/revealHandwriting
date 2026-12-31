@@ -37,6 +37,7 @@ window.revealHandwriting = window.revealHandwriting || {
 };
 
 const initHandwriting = function (Reveal) {
+    const isAndroid = /Android/i.test(navigator.userAgent);
     let svg;
     let isDrawing = false;
     let isErasing = false;
@@ -48,6 +49,7 @@ const initHandwriting = function (Reveal) {
     let penHoveringReveal = false;
     let suppressPenHoverLock = false;
     const activeTouchPointers = new Set();
+    let samsungHoverErasePointerId = null;
 
     let currentStrokeGroup = null;
     let dynamicTailPath = null;
@@ -901,6 +903,12 @@ const initHandwriting = function (Reveal) {
         if (swatch) swatch.classList.add('selected');
     }
 
+    function removeEraserCursor() {
+        if (!eraserCursor) return;
+        eraserCursor.remove();
+        eraserCursor = null;
+    }
+
     function eraseAt(x, y) {
         showTooltipIcon(x, y, ERASER_ICON_SVG, 200);
         const element = document.elementFromPoint(x, y);
@@ -1103,6 +1111,44 @@ const initHandwriting = function (Reveal) {
         } else if (key === 'v' && copiedElements.length > 0) {
             event.preventDefault();
             pasteSelection();
+        }
+    }
+
+    function isSamsungHoverEraseButton(event) {
+        return event.pointerType === 'pen'
+            && event.buttons === 1
+            && event.pressure === 0
+            && event.button === -1;
+    }
+
+    function handleSamsungHoverEraseButton(event) {
+        if (event.pointerType !== 'pen') return;
+
+        if (samsungHoverErasePointerId === event.pointerId) {
+            if (event.type === 'pointerup' || event.type === 'pointercancel' || event.buttons !== 1) {
+                samsungHoverErasePointerId = null;
+                if (event.type === 'pointermove') endPenSession(event);
+                isErasing = false;
+                removeEraserCursor();
+            }
+            return;
+        }
+
+        if (!isSamsungHoverEraseButton(event) || !svg || isMovingSelection) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (target && target.closest(
+            '#notes-tool-container, #notes-delete-button-container, #notes-tool-menu, #polygon-fill-palette'
+        )) return;
+
+        samsungHoverErasePointerId = event.pointerId;
+        if (!penSession) beginPenSession(event);
+        isDrawing = false;
+        isLassoing = false;
+        isErasing = true;
+        clearSelection();
+        event.preventDefault();
+        if (event.type === 'pointerdown') {
+            event.stopPropagation();
         }
     }
 
@@ -1458,6 +1504,11 @@ const initHandwriting = function (Reveal) {
 
     function setupPenEvents() {
         document.addEventListener('keydown', handleSelectionClipboardKeydown);
+        if (isAndroid) {
+            ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(type => {
+                document.addEventListener(type, handleSamsungHoverEraseButton, true);
+            });
+        }
 
         window.addEventListener('pointerdown', event => {
             if (event.pointerType === 'pen') return;
@@ -2210,10 +2261,7 @@ const initHandwriting = function (Reveal) {
         });
 
         function endStroke() {
-            if (eraserCursor) {
-                eraserCursor.remove();
-                eraserCursor = null;
-            }
+            removeEraserCursor();
             if (isDrawing) {
                 isDrawing = false;
                 const strokeCanvas = (currentStrokeGroup
