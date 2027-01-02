@@ -26,10 +26,6 @@
     display: none !important;
 }
 
-.reveal .controls {
-    display: none !important;
-}
-
 .notes-ui-button {
     width: var(--notes-button-size);
     height: var(--notes-button-size);

@@ -148,7 +148,6 @@ const initHandwriting = function (Reveal) {
 
     let saveTimeout;
     let undoStack = [];
-    let lastKnownDrawingStates = new Map();
     let dirtySlideIds = new Set();
     const MAX_UNDO_STEPS = 20;
 
@@ -188,41 +187,74 @@ const initHandwriting = function (Reveal) {
         if (!previousButton || !nextButton) return;
 
         const routes = Reveal.availableRoutes();
-        previousButton.disabled = !routes.left && !routes.up;
-        nextButton.disabled = !routes.right && !routes.down;
+        previousButton.disabled = !routes.left;
+        nextButton.disabled = !routes.right;
         previousButton.setAttribute('aria-label', 'Previous slide');
         nextButton.setAttribute('aria-label', 'Next slide');
         previousButton.title = 'Previous slide';
         nextButton.title = 'Next slide';
     }
 
-    function recordUndoStep(slideSvg = currentSlideGroup) {
-        if (!slideSvg) return;
+    function recordUndoAction(slideSvg, undo) {
+        if (!slideSvg || typeof undo !== 'function') return;
         const id = getSlideId(slideSvg);
         if (!id) return;
 
-        const currentState = getPersistentCanvasContent(slideSvg);
-        if (!lastKnownDrawingStates.has(id)) {
-            lastKnownDrawingStates.set(id, currentState);
-            return;
-        }
-        const previousState = lastKnownDrawingStates.get(id);
-        if (currentState === previousState) return;
-
-        undoStack.push({ slideId: id, content: previousState });
+        undoStack.push({ slideId: id, undo });
         if (undoStack.length > MAX_UNDO_STEPS) undoStack.shift();
-        lastKnownDrawingStates.set(id, currentState);
         updateUndoButton();
+    }
+
+    function clearPendingFillForElements(elements) {
+        if (!pendingFillGroup || !elements.some(element =>
+            element === pendingFillGroup || element.contains(pendingFillGroup)
+        )) return;
+        pendingFillGroup = null;
+        const fillPalette = document.getElementById('polygon-fill-palette');
+        if (fillPalette) fillPalette.style.display = 'none';
+    }
+
+    function recordAddedElements(slideSvg, elements) {
+        const addedElements = Array.from(new Set(elements.filter(element => element && element.parentNode)));
+        if (addedElements.length === 0) return;
+
+        recordUndoAction(slideSvg, () => {
+            if (addedElements.some(element =>
+                selectedElements.includes(element) || selectedImageGroup === element
+            )) clearSelection();
+            clearPendingFillForElements(addedElements);
+            addedElements.forEach(element => element.remove());
+        });
+    }
+
+    function recordRemovedElements(slideSvg, elements) {
+        const removedElements = Array.from(new Set(elements.filter(element => element && element.parentNode)))
+            .map(element => ({
+                element,
+                parent: element.parentNode,
+                nextSibling: element.nextSibling
+            }));
+        if (removedElements.length === 0) return;
+
+        clearPendingFillForElements(removedElements.map(item => item.element));
+        recordUndoAction(slideSvg, () => {
+            removedElements.slice().reverse().forEach(item => {
+                const reference = item.nextSibling && item.nextSibling.parentNode === item.parent
+                    ? item.nextSibling
+                    : null;
+                item.parent.insertBefore(item.element, reference);
+            });
+        });
     }
 
     function undoLastAction() {
         if (undoStack.length === 0) return;
 
-        const previousState = undoStack.pop();
+        const action = undoStack[undoStack.length - 1];
         let targetCanvas = null;
         Reveal.getSlides().some(slide => {
             const slideSvg = slide.querySelector('.slide-notes-canvas');
-            if (slideSvg && getSlideId(slideSvg) === previousState.slideId) {
+            if (slideSvg && getSlideId(slideSvg) === action.slideId) {
                 targetCanvas = slideSvg;
                 return true;
             }
@@ -230,20 +262,21 @@ const initHandwriting = function (Reveal) {
         });
         if (!targetCanvas) {
             console.warn('Handwriting plugin: Cannot undo because the slide no longer exists.');
+            undoStack.pop();
             updateUndoButton();
             return;
         }
 
-        targetCanvas.innerHTML = previousState.content;
-        updateActiveSlideGroup();
-        lastKnownDrawingStates.set(previousState.slideId, getPersistentCanvasContent(targetCanvas));
-        dirtySlideIds.add(previousState.slideId);
+        action.undo();
+        undoStack.pop();
+        const currentSlide = Reveal.getCurrentSlide();
+        if (currentSlide && currentSlide.contains(targetCanvas)) updateActiveSlideGroup();
+        requestSave(targetCanvas);
         flushPendingSave();
         updateUndoButton();
     }
 
     function requestSave(slideSvg = currentSlideGroup) {
-        recordUndoStep(slideSvg);
         if (slideSvg) {
             const id = getSlideId(slideSvg);
             if (id) dirtySlideIds.add(id);
@@ -477,7 +510,6 @@ const initHandwriting = function (Reveal) {
     };
 
     Reveal.on('ready', event => {
-        Reveal.configure({ controls: false });
         loadFromSessionStorage();
 
         const revealContainer = document.querySelector('.reveal');
@@ -559,18 +591,10 @@ const initHandwriting = function (Reveal) {
             flushPendingSave();
             updateActiveSlideGroup();
             updateNavigationButtons();
-            if (currentSlideGroup) {
-                const id = getSlideId(currentSlideGroup);
-                if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
-            }
         });
         Reveal.on('fragmentshown', updateNavigationButtons);
         Reveal.on('fragmenthidden', updateNavigationButtons);
         updateActiveSlideGroup();
-        if (currentSlideGroup) {
-            const id = getSlideId(currentSlideGroup);
-            if (id) lastKnownDrawingStates.set(id, getPersistentCanvasContent(currentSlideGroup));
-        }
         updateUndoButton();
         updateNavigationButtons();
 
@@ -616,12 +640,20 @@ const initHandwriting = function (Reveal) {
         clearSelection();
 
         if (currentTool === 'line') {
+            const completedLine = currentLineGroup;
+            const strokeCanvas = completedLine
+                ? completedLine.closest('.slide-notes-canvas')
+                : currentSlideGroup;
             lineCircles.forEach(c => c.remove());
             if (tempLinePath) tempLinePath.remove();
             linePoints = [];
             currentLineGroup = null;
             tempLinePath = null;
             lineCircles = [];
+            if (completedLine) {
+                recordAddedElements(strokeCanvas, [completedLine]);
+                requestSave(strokeCanvas);
+            }
         }
 
         if (currentTool === 'arrow') {
@@ -722,13 +754,20 @@ const initHandwriting = function (Reveal) {
 
     function setTool(toolName) {
         if (currentTool === 'line' && toolName !== 'line') {
+            const completedLine = currentLineGroup;
+            const strokeCanvas = completedLine
+                ? completedLine.closest('.slide-notes-canvas')
+                : currentSlideGroup;
             lineCircles.forEach(c => c.remove());
             if (tempLinePath) tempLinePath.remove();
             linePoints = [];
             currentLineGroup = null;
             tempLinePath = null;
             lineCircles = [];
-            requestSave();
+            if (completedLine) {
+                recordAddedElements(strokeCanvas, [completedLine]);
+                requestSave(strokeCanvas);
+            }
         }
 
         if (currentTool === 'arrow' && toolName !== 'arrow') {
@@ -737,7 +776,6 @@ const initHandwriting = function (Reveal) {
             currentArrowGroup = null;
             arrowShaftPath = null;
             arrowHeadPath = null;
-            requestSave();
         }
 
         if (currentTool === 'circle' && toolName !== 'circle') {
@@ -747,7 +785,6 @@ const initHandwriting = function (Reveal) {
             currentCircleGroup = null;
             tempCirclePath = null;
             centerCircle = null;
-            requestSave();
         }
 
         if (currentTool === 'rectangle' && toolName !== 'rectangle') {
@@ -755,7 +792,6 @@ const initHandwriting = function (Reveal) {
             rectangleStart = null;
             currentRectangleGroup = null;
             tempRectangle = null;
-            requestSave();
         }
 
         if (currentTool === 'arc' && toolName !== 'arc') {
@@ -770,7 +806,6 @@ const initHandwriting = function (Reveal) {
             tempArcPath = null;
             arcCenterMarker = null;
             arcStartMarker = null;
-            requestSave();
         }
 
         currentTool = toolName;
@@ -916,6 +951,7 @@ const initHandwriting = function (Reveal) {
             const group = element.closest('g.stroke-group, circle.dot');
             if (group && group.closest('.slide-notes-canvas') === currentSlideGroup) {
                 if (group.id === 'current-lasso') return;
+                recordRemovedElements(currentSlideGroup, [group]);
                 group.remove();
                 requestSave();
             }
@@ -1096,6 +1132,7 @@ const initHandwriting = function (Reveal) {
         const deleteButton = document.getElementById('notes-delete-button-container');
         if (deleteButton) deleteButton.style.display = 'flex';
         updateClipboardButtons();
+        recordAddedElements(currentSlideGroup, selectedElements);
         requestSave();
     }
 
@@ -1424,9 +1461,35 @@ const initHandwriting = function (Reveal) {
 
     function finishPastedImageInteraction(event) {
         if (!imagePointerInteraction || imagePointerInteraction.pointerId !== event.pointerId) return false;
+        const interaction = imagePointerInteraction;
+        const group = interaction.group;
+        const slideCanvas = group.closest('.slide-notes-canvas');
+        const changed = interaction.centerX !== parseFloat(group.getAttribute('data-center-x'))
+            || interaction.centerY !== parseFloat(group.getAttribute('data-center-y'))
+            || interaction.width !== parseFloat(group.getAttribute('data-image-width'))
+            || interaction.height !== parseFloat(group.getAttribute('data-image-height'))
+            || interaction.rotation !== parseFloat(group.getAttribute('data-rotation'));
+        if (changed) {
+            recordUndoAction(slideCanvas, () => {
+                group.setAttribute('data-center-x', interaction.centerX);
+                group.setAttribute('data-center-y', interaction.centerY);
+                group.setAttribute('data-image-width', interaction.width);
+                group.setAttribute('data-image-height', interaction.height);
+                group.setAttribute('data-rotation', interaction.rotation);
+                const image = group.querySelector('image');
+                if (image) {
+                    image.setAttribute('x', -interaction.width / 2);
+                    image.setAttribute('y', -interaction.height / 2);
+                    image.setAttribute('width', interaction.width);
+                    image.setAttribute('height', interaction.height);
+                }
+                updatePastedImageTransform(group);
+                if (selectedImageGroup === group) updatePastedImageControls(group);
+            });
+            requestSave(slideCanvas);
+        }
         imagePointerInteraction = null;
         if (svg) svg.style.pointerEvents = 'none';
-        requestSave();
         return true;
     }
 
@@ -1479,6 +1542,7 @@ const initHandwriting = function (Reveal) {
 
                 getPastedImageLayer(currentSlideGroup).appendChild(group);
                 selectPastedImage(group);
+                recordAddedElements(currentSlideGroup, [group]);
                 requestSave();
             };
             image.src = reader.result;
@@ -1671,10 +1735,12 @@ const initHandwriting = function (Reveal) {
                 }
 
                 if (snapIndex !== -1) {
+                    const completedLine = currentLineGroup;
                     const snapPt = linePoints[snapIndex];
                     const fixedPath = currentLineGroup.querySelector('.fixed-lines');
                     const d = fixedPath.getAttribute("d");
                     fixedPath.setAttribute("d", d + ` L ${snapPt.x} ${snapPt.y} Z`);
+                    recordAddedElements(currentSlideGroup, [completedLine]);
 
                     pendingFillGroup = currentLineGroup;
                     const fillPal = document.getElementById('polygon-fill-palette');
@@ -1692,6 +1758,7 @@ const initHandwriting = function (Reveal) {
                     lineCircles = [];
                     setTool(previousTool || 'pen');
                     syncPaletteSelection();
+                    requestSave(currentSlideGroup);
                     return;
                 }
 
@@ -1767,6 +1834,8 @@ const initHandwriting = function (Reveal) {
                 } else {
                     if (Math.hypot(pt.x - arrowStart.x, pt.y - arrowStart.y) === 0) return;
                     setArrowGeometry(arrowStart, pt, arrowShaftPath, arrowHeadPath, strokeWidths['pen']);
+                    const completedArrow = currentArrowGroup;
+                    recordAddedElements(currentSlideGroup, [completedArrow]);
                     arrowStart = null;
                     currentArrowGroup = null;
                     arrowShaftPath = null;
@@ -1838,6 +1907,7 @@ const initHandwriting = function (Reveal) {
                 } else {
                     const path = getArcPath(arcCenter, arcStart, pt);
                     if (!path) return;
+                    const completedArc = currentArcGroup;
                     fixedArcPath.setAttribute("d", path);
                     fillArcPath.setAttribute("d", getArcPath(arcCenter, arcStart, pt, true));
                     pendingFillGroup = fillArcPath;
@@ -1860,8 +1930,10 @@ const initHandwriting = function (Reveal) {
                     arcCenterMarker = null;
                     arcStartMarker = null;
 
+                    recordAddedElements(currentSlideGroup, [completedArc]);
                     setTool(previousTool || 'pen');
                     syncPaletteSelection();
+                    requestSave(currentSlideGroup);
                 }
             } else if (currentTool === 'rectangle') {
                 clearSelection();
@@ -1894,6 +1966,7 @@ const initHandwriting = function (Reveal) {
                     currentRectangleGroup.appendChild(tempRectangle);
                     currentSlideGroup.querySelector('.pen-strokes').appendChild(currentRectangleGroup);
                 } else {
+                    const completedRectangle = currentRectangleGroup;
                     setRectangleBounds(currentRectangleGroup.querySelector('.fixed-rectangle'), rectangleStart, pt);
                     if (tempRectangle) tempRectangle.remove();
 
@@ -1908,8 +1981,10 @@ const initHandwriting = function (Reveal) {
                     rectangleStart = null;
                     currentRectangleGroup = null;
                     tempRectangle = null;
+                    recordAddedElements(currentSlideGroup, [completedRectangle]);
                     setTool(previousTool || 'pen');
                     syncPaletteSelection();
+                    requestSave(currentSlideGroup);
                 }
             } else if (currentTool === 'circle') {
                 const now = Date.now();
@@ -1972,6 +2047,7 @@ const initHandwriting = function (Reveal) {
                     currentSlideGroup.querySelector('.pen-strokes').appendChild(centerCircle);
                 } else {
                     const r = Math.hypot(pt.x - circleCenter.x, pt.y - circleCenter.y);
+                    const completedCircle = currentCircleGroup;
                     const fixedCircle = currentCircleGroup.querySelector('.fixed-circle');
                     fixedCircle.setAttribute("r", r);
 
@@ -1990,8 +2066,10 @@ const initHandwriting = function (Reveal) {
                     tempCirclePath = null;
                     centerCircle = null;
 
+                    recordAddedElements(currentSlideGroup, [completedCircle]);
                     setTool(previousTool || 'pen');
                     syncPaletteSelection();
+                    requestSave(currentSlideGroup);
                 }
             } else {
                 clearSelection();
@@ -2208,10 +2286,38 @@ const initHandwriting = function (Reveal) {
             if (isDraggingSelection) {
                 const pt = getPointInSvg(e.clientX, e.clientY);
                 moveSelectedElements(pt.x - dragStartPos.x, pt.y - dragStartPos.y);
+                const movedElements = selectedElements.slice();
+                const originalTransforms = new Map(selectionBaseTransforms);
+                const changed = movedElements.some(element => {
+                    const original = originalTransforms.get(element);
+                    if (element.classList.contains('pasted-image')) {
+                        return original && (
+                            original.centerX !== parseFloat(element.getAttribute('data-center-x'))
+                            || original.centerY !== parseFloat(element.getAttribute('data-center-y'))
+                        );
+                    }
+                    return original !== (element.getAttribute('transform') || '');
+                });
+                if (changed) {
+                    recordUndoAction(currentSlideGroup, () => {
+                        movedElements.forEach(element => {
+                            const original = originalTransforms.get(element);
+                            if (element.classList.contains('pasted-image')) {
+                                element.setAttribute('data-center-x', original.centerX);
+                                element.setAttribute('data-center-y', original.centerY);
+                                updatePastedImageTransform(element);
+                            } else if (original) {
+                                element.setAttribute('transform', original);
+                            } else {
+                                element.removeAttribute('transform');
+                            }
+                        });
+                    });
+                }
                 isDraggingSelection = false;
                 clearSelection();
                 setTool('pen');
-                requestSave();
+                if (changed) requestSave();
                 return;
             }
 
@@ -2267,6 +2373,7 @@ const initHandwriting = function (Reveal) {
                 const strokeCanvas = (currentStrokeGroup
                     ? currentStrokeGroup.closest('.slide-notes-canvas')
                     : null) || currentSlideGroup;
+                let addedElement = null;
 
                 if (currentStrokeGroup && currentPoints.length === 1 && pendingPoints.length === 0) {
                     const p = currentPoints[0];
@@ -2292,6 +2399,7 @@ const initHandwriting = function (Reveal) {
                     } else {
                         strokeCanvas.querySelector('.pen-strokes').appendChild(dot);
                     }
+                    addedElement = dot;
                 }
                 else if (currentStrokeGroup) {
                     if (pendingPoints.length > 0) {
@@ -2320,6 +2428,7 @@ const initHandwriting = function (Reveal) {
                     }
 
                     currentStrokeGroup.setAttribute('shape-rendering', 'geometricPrecision');
+                    addedElement = currentStrokeGroup;
                 }
 
                 pendingPoints = [];
@@ -2328,6 +2437,7 @@ const initHandwriting = function (Reveal) {
                 currentStrokeGroup = null;
                 dynamicTailPath = null;
 
+                recordAddedElements(strokeCanvas, [addedElement]);
                 requestSave(strokeCanvas);
             }
             isErasing = false;
@@ -2573,11 +2683,21 @@ const initHandwriting = function (Reveal) {
         fillPalette.addEventListener('click', (e) => {
             const swatch = e.target.closest('.color-swatch');
             if (swatch && pendingFillGroup) {
-                pendingFillGroup.setAttribute('fill', swatch.dataset.color);
-                pendingFillGroup.setAttribute('fill-opacity', '0.6');
+                const fillTarget = pendingFillGroup;
+                const slideCanvas = fillTarget.closest('.slide-notes-canvas');
+                const previousFill = fillTarget.getAttribute('fill');
+                const previousFillOpacity = fillTarget.getAttribute('fill-opacity');
+                fillTarget.setAttribute('fill', swatch.dataset.color);
+                fillTarget.setAttribute('fill-opacity', '0.6');
+                recordUndoAction(slideCanvas, () => {
+                    if (previousFill === null) fillTarget.removeAttribute('fill');
+                    else fillTarget.setAttribute('fill', previousFill);
+                    if (previousFillOpacity === null) fillTarget.removeAttribute('fill-opacity');
+                    else fillTarget.setAttribute('fill-opacity', previousFillOpacity);
+                });
                 fillPalette.style.display = 'none';
                 pendingFillGroup = null;
-                requestSave();
+                requestSave(slideCanvas);
             }
         });
         document.body.appendChild(fillPalette);
@@ -2716,7 +2836,7 @@ const initHandwriting = function (Reveal) {
         previousButton.id = 'notes-previous-slide-button';
         previousButton.className = 'notes-ui-button';
         previousButton.innerHTML = PREVIOUS_ICON_SVG;
-        previousButton.addEventListener('click', () => Reveal.prev());
+        previousButton.addEventListener('click', () => Reveal.left());
         container.appendChild(previousButton);
 
         const nextButton = document.createElement('button');
@@ -2724,7 +2844,7 @@ const initHandwriting = function (Reveal) {
         nextButton.id = 'notes-next-slide-button';
         nextButton.className = 'notes-ui-button';
         nextButton.innerHTML = NEXT_ICON_SVG;
-        nextButton.addEventListener('click', () => Reveal.next());
+        nextButton.addEventListener('click', () => Reveal.right());
         container.appendChild(nextButton);
 
         document.body.appendChild(container);
@@ -2761,8 +2881,12 @@ const initHandwriting = function (Reveal) {
         deleteBtn.title = 'Delete Selection';
         deleteBtn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>`;
         deleteBtn.onclick = () => {
-            selectedElements.forEach(el => el.remove());
-            if (selectedImageGroup) selectedImageGroup.remove();
+            const elementsToDelete = [...new Set([
+                ...selectedElements,
+                ...(selectedImageGroup ? [selectedImageGroup] : [])
+            ])];
+            recordRemovedElements(currentSlideGroup, elementsToDelete);
+            elementsToDelete.forEach(el => el.remove());
             const lassoEl = document.getElementById('current-lasso');
             if (lassoEl) lassoEl.remove();
             clearSelection();
